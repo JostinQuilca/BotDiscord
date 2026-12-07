@@ -5,12 +5,22 @@
 //  idiomas elegidos. Es bidireccional.
 // ============================================================
 import 'dotenv/config';
+// El WebSocket de Discord (libreria ws) no usa el proxy del entorno por si
+// solo: sin esto, en servidores detras de un proxy la conexion al gateway
+// falla con EPROTO. global-agent conecta http/https (y el handshake de ws)
+// a las variables HTTP_PROXY/HTTPS_PROXY del sistema. En un PC normal sin
+// proxy, simplemente no hace nada.
+import { createGlobalProxyAgent } from 'global-agent';
+if (process.env.HTTPS_PROXY || process.env.https_proxy) {
+  try { createGlobalProxyAgent({ environmentVariableNamespace: '' }); } catch { /* sin proxy */ }
+}
 import {
   Client, GatewayIntentBits, Events, EmbedBuilder, MessageFlags,
   REST, Routes, SlashCommandBuilder,
-  StringSelectMenuBuilder, ActionRowBuilder,
+  StringSelectMenuBuilder, ActionRowBuilder, Partials,
 } from 'discord.js';
 import { traducir, norm } from './translate.js';
+import { permisoTraduccion, registrarUso, esPremium, avisoPremium, SUPPORT_INVITE } from './premium.js';
 import { setIdioma, getIdiomas } from './store.js';
 
 // Limpia valores del entorno: quita espacios, saltos de linea y comillas que
@@ -60,6 +70,23 @@ const etiqueta = (c) => {
   return i ? `${i[1]} ${i[0]}` : c;
 };
 
+// ---- Modo banderas (como iTranslator) ----
+// Reaccionar a un mensaje con una bandera traduce ESE mensaje a ese idioma.
+// Se arma desde el catalogo LANGS + alias extra (🇺🇸 = ingles, 🇵🇹 = portugues).
+const FLAG2LANG = {};
+for (const l of LANGS) FLAG2LANG[l.f] = l.c;
+FLAG2LANG['🇺🇸'] = 'en';
+FLAG2LANG['🇵🇹'] = 'pt';
+FLAG2LANG['🇬🇧'] = 'en';
+
+// Traduccion automatica de cada mensaje (el diseno original). Se puede apagar
+// con AUTO_TRANSLATE=off para servidores donde solo se quiere el modo banderas.
+const AUTO = (process.env.AUTO_TRANSLATE || 'on').toLowerCase() !== 'off';
+
+// Claves "mensajeId:idioma" ya traducidas por bandera en esta sesion,
+// para no repetir la misma traduccion si entra mas de un evento.
+const banderasHechas = new Set();
+
 if (!TOKEN) {
   console.error('❌ Falta DISCORD_TOKEN en el archivo .env (copia .env.example a .env).');
   process.exit(1);
@@ -103,6 +130,30 @@ const comandos = [
     .setName('panel')
     .setDescription('Publica un panel fijo para que TODOS elijan su idioma')
     .toJSON(),
+  new SlashCommandBuilder()
+    .setName('translate')
+    .setDescription('Translate a text into another language')
+    .addStringOption((o) => o
+      .setName('texto')
+      .setDescription('The text to translate')
+      .setRequired(true))
+    .addStringOption((o) => o
+      .setName('idioma')
+      .setDescription('Target language')
+      .setRequired(true)
+      .addChoices(
+        { name: '🇪🇸 Español', value: 'es' },
+        { name: '🇬🇧 English', value: 'en' },
+        { name: '🇫🇷 Français', value: 'fr' },
+        { name: '🇵🇹 Português', value: 'pt' },
+        { name: '🇮🇹 Italiano', value: 'it' },
+        { name: '🇩🇪 Deutsch', value: 'de' },
+      ))
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName('premium')
+    .setDescription('See what Traductor Premium unlocks for this server')
+    .toJSON(),
 ];
 
 async function registrarComandos(appId) {
@@ -133,8 +184,11 @@ const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.GuildMessageReactions, // para el modo banderas
     GatewayIntentBits.MessageContent, // PRIVILEGIADO: activar en el portal
   ],
+  // Sin partials, las reacciones en mensajes viejos (no cacheados) no llegan.
+  partials: [Partials.Channel, Partials.Message, Partials.Reaction, Partials.User],
 });
 
 client.once(Events.ClientReady, async (c) => {
@@ -193,6 +247,52 @@ client.on(Events.InteractionCreate, async (i) => {
       return;
     }
 
+    // Comando /premium -> explica el plan gratis vs Premium de este servidor.
+    if (i.isChatInputCommand() && i.commandName === 'premium') {
+      const ya = esPremium(i.guildId);
+      const embed = new EmbedBuilder()
+        .setColor(0xf1c40f)
+        .setTitle('🌟 Traductor Premium')
+        .setDescription(ya
+          ? '✅ **This server already has Premium.** Unlimited translations, all 19 languages and automatic mode are unlocked. Enjoy!'
+          : '**Free** (this server): flag reactions and /translate, 300 translations/day, 6 languages (🇪🇸 🇬🇧 🇫🇷 🇵🇹 🇮🇹 🇩🇪).\n\n' +
+            '**Premium**: unlimited translations, all **19 languages**, and automatic mode (everyone reads in their own language, no reactions needed) — for less than the big translator bots.\n\n' +
+            `To get Premium for your server, join our support server: ${SUPPORT_INVITE}`);
+      await i.reply({ embeds: [embed] });
+      return;
+    }
+
+    // Comando /translate -> traduce un texto suelto al idioma elegido (publico,
+    // como hacia iTranslator: lo ve todo el canal).
+    if (i.isChatInputCommand() && i.commandName === 'translate') {
+      const texto = i.options.getString('texto');
+      const destino = norm(i.options.getString('idioma'));
+      await i.deferReply();
+      const permiso = permisoTraduccion(i.guildId, destino);
+      if (!permiso.ok) {
+        await i.editReply(avisoPremium(permiso.motivo));
+        return;
+      }
+      try {
+        const { texto: traducido, origen } = await traducir(texto, destino);
+        if (norm(origen) === destino || traducido.trim().toLowerCase() === texto.trim().toLowerCase()) {
+          await i.editReply('🤔 That text is already in that language.');
+          return;
+        }
+        const embed = new EmbedBuilder()
+          .setColor(0x5865f2)
+          .setAuthor({ name: i.user.username, iconURL: i.user.displayAvatarURL() })
+          .setDescription(`${etiqueta(destino)} — ${traducido}`)
+          .setFooter({ text: `Original: ${texto.slice(0, 200)}` });
+        await i.editReply({ embeds: [embed] });
+        registrarUso(i.guildId);
+      } catch (e) {
+        console.error('Error en /translate:', e.message);
+        await i.editReply('❌ Could not translate that right now, try again in a moment.');
+      }
+      return;
+    }
+
     // El usuario eligio idioma en el menu (sirve igual en /idioma y en el panel).
     // Responde en PRIVADO y no toca el panel, para que siga disponible para todos.
     if (i.isStringSelectMenu() && i.customId.startsWith('sel_idioma')) {
@@ -210,6 +310,8 @@ client.on(Events.InteractionCreate, async (i) => {
 
 client.on(Events.MessageCreate, async (msg) => {
   try {
+    if (!AUTO) return;                                 // modo banderas: no auto-traducir
+    if (!esPremium(msg.guild?.id)) return;             // el modo automatico es Premium
     if (msg.author.bot || msg.system) return;        // ignora bots y avisos
     if (!msg.guild) return;                            // solo en servidores
     if (CHANNEL_ID && msg.channelId !== CHANNEL_ID) return;
@@ -248,6 +350,56 @@ client.on(Events.MessageCreate, async (msg) => {
     await msg.reply({ embeds: [embed], allowedMentions: { repliedUser: false } });
   } catch (e) {
     console.error('Error en messageCreate:', e.message);
+  }
+});
+
+// ---------- Modo banderas: reaccionar 🇪🇸 🇫🇷 🇬🇧... traduce el mensaje ----------
+client.on(Events.MessageReactionAdd, async (reaction, user) => {
+  try {
+    if (user.bot) return;
+    const destino = FLAG2LANG[reaction.emoji.name];
+    if (!destino) return;                              // no es una bandera del catalogo
+
+    if (reaction.partial) await reaction.fetch();
+    const msg = reaction.message;
+    if (msg.partial) await msg.fetch();
+    if (!msg.guild || msg.author?.bot) return;         // solo mensajes de personas
+
+    // Si la bandera ya tenia reacciones, la traduccion ya se pidio antes.
+    if ((reaction.count ?? 1) > 1) return;
+    const clave = `${msg.id}:${destino}`;
+    if (banderasHechas.has(clave)) return;
+    banderasHechas.add(clave);
+
+    const texto = msg.content?.trim();
+    if (!texto) return;                                // sin texto no hay nada que traducir
+
+    // Freemium: servidores gratis tienen tope diario e idiomas base.
+    const permiso = permisoTraduccion(msg.guild.id, destino);
+    if (!permiso.ok) {
+      if (permiso.avisar) {
+        await msg.reply({ content: avisoPremium(permiso.motivo), allowedMentions: { repliedUser: false } }).catch(() => {});
+      }
+      return;
+    }
+
+    const { texto: traducido, origen } = await traducir(texto, destino);
+    if (norm(origen) === norm(destino)) return;        // ya esta en ese idioma
+    if (traducido.trim().toLowerCase() === texto.toLowerCase()) return;
+
+    const embed = new EmbedBuilder()
+      .setColor(0x5865f2)
+      .setAuthor({
+        name: msg.member?.displayName || msg.author.username,
+        iconURL: msg.author.displayAvatarURL(),
+      })
+      .setDescription(`${etiqueta(destino)} — ${traducido}`)
+      .setFooter({ text: '🌐 Flag translation' });
+
+    await msg.reply({ embeds: [embed], allowedMentions: { repliedUser: false } });
+    registrarUso(msg.guild.id);
+  } catch (e) {
+    console.error('Error en reacción de bandera:', e.message);
   }
 });
 

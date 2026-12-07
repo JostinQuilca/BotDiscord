@@ -33,7 +33,30 @@ async function traductorLibre() {
  */
 export async function traducir(texto, destino) {
   if (process.env.DEEPL_API_KEY) return traducirDeepL(texto, destino);
+  // Motor propio (LibreTranslate auto-hospedado): sin limites ni API key.
+  // Si falla (servidor caido), se cae al traductor libre de Google.
+  if (process.env.LIBRETRANSLATE_URL) {
+    try {
+      return await traducirLibreTranslate(texto, destino);
+    } catch (e) {
+      console.error('LibreTranslate falló, usando Google libre:', e.message);
+    }
+  }
   return traducirGoogleLibre(texto, destino);
+}
+
+async function traducirLibreTranslate(texto, destino) {
+  const base = process.env.LIBRETRANSLATE_URL.replace(/\/$/, '');
+  const r = await fetch(`${base}/translate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ q: texto, source: 'auto', target: norm(destino), format: 'text' }),
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!r.ok) throw new Error(`LibreTranslate ${r.status}: ${await r.text()}`);
+  const data = await r.json();
+  const origen = norm(data.detectedLanguage?.language || data.detected_language?.language || '');
+  return { texto: data.translatedText, origen };
 }
 
 async function traducirGoogleLibre(texto, destino) {
