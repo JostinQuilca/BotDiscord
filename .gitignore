@@ -1,3 +1,7 @@
 node_modules/
 .env
 data/idiomas.json
+
+bot.log
+data/uso.json
+data/guilds-conocidos.json
